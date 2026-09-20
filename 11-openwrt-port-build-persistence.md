@@ -1,4 +1,30 @@
+> _Mirror of [`docs/`](https://github.com/Cris7015/xr500v-openwrt/tree/main/docs) in the repository, generated 2026-09-20 by `scripts/sync-github-wiki.py`. Edit the files in `docs/`, not the wiki._
+
 ## Summary
+
+> ### Where it stands now (20 September 2026)
+>
+> Since r7 (9 September 2026) the images are built from **Matheus Sampaio Queiroga's
+> `airoha_en7523` OpenWrt tree** (target `airoha/en751221`, Linux 6.18.41, `apk`), not
+> from the cjdelisle overlay described below. Each release is a locked recipe:
+> `sources.lock.json` pins the base and the five feeds by commit, `overlay.json` records
+> every changed file with its checksum and mode, `config.seed` freezes the configuration,
+> `build.py` prepares and verifies the tree, and host tests cover the telephony and PPE
+> helpers. Every release tree is diffed against the previous one (kernel, modules, rootfs,
+> device tree) before its image is accepted. The recipe itself is not published yet;
+> `integrations/matheus/` is the review export of the source delta.
+>
+> Two device profiles exist: `tplink_archer-xr500v-v1` (OEM bootloader, slot B + the
+> 64 MiB `openwrt_ubi` overlay, BMT94) and `tplink_archer-xr500v-v1-ubootmod` (U-Boot +
+> UBI, FIT image, chapter 12). A package feed built against the release kernel ships with
+> each release because `downloads.openwrt.org` has nothing for this target.
+>
+> Upstream: on Matheus's Gitea, OpenWrt PRs 64 (board DTS, approved), 67 (U-Boot layout)
+> and 68 (Wi-Fi); kernel PRs 52 (APD) and 53 (TX-queue wake) merged, 54 (TRGMII tap) and
+> 55 (PCIe port0) in review; U-Boot PR 8 (board, ESMT NAND, BootROM chainloader, timebase).
+> In `openwrt/openwrt` the `econet` target (kernel 6.18, twelve boards) still has no
+> XR500v and no DSA for EN751221 boards. The rest of this page documents the earlier
+> overlay-on-cjdelisle port and its traps; the recipe replaced it.
 
 This page is the developer / contributor guide for the OpenWrt port of the **TP-Link Archer XR500v** (SoC: EcoNet/Airoha **EN751221**, MIPS 24Kc/34Kc big-endian). A full OpenWrt 6.12 image boots from the device's second flash slot with working LAN (nested DSA), dual-band WiFi, USB and a reconstructed FXS/VoIP stack. The port is **not** a fork of OpenWrt — it is a small *overlay* (a handful of `package/` and `target/` directories plus a `config.seed`) layered on top of Caleb James DeLisle's `cjdelisle/openwrt` tree, which is itself the upstream of the now-mainline `econet` target. This document covers the upstream status, the overlay structure and pinned bases, the build environment, the iterate→build→flash loop, the UBIFS overlay persistence machinery (with its first-boot provisioning step), and the build traps that cost the most time — chiefly the duplicate-package stale-driver trap. For the hardware-level details of each subsystem, see the per-subsystem pages cross-referenced below.
 
@@ -71,7 +97,7 @@ CONFIG_PACKAGE_wpad-basic-mbedtls=y          # WiFi auth
 CONFIG_PACKAGE_luci=y ...                     # web UI
 ```
 
-The kernel-diet lines (`KALLSYMS`/`DEBUG_INFO` off) are not optional: the compressed kernel must fit the on-flash `kernel1` partition, which is **3 MB (3072k)**. With debug symbols in, the LZMA kernel overflows and the `dd conv=sync` (which rounds up to the next 3072k multiple) silently produces an image the bootloader cannot decode. See **256 MB RAM & kernel diet** for the full story.
+The kernel-diet lines (`KALLSYMS`/`DEBUG_INFO` off) are not optional: the compressed kernel plus its 512-byte TP-Link/TrendChip header must fit the on-flash `kernel1` partition, which is **3 MB (3072k)**.  The actual compressed-kernel ceiling is therefore `0x300000 - 0x200 = 0x2ffe00`, not a full 3 MiB. With debug symbols in, the LZMA kernel overflows and the `dd conv=sync` (which rounds up to the next 3072k multiple) silently produces an image the bootloader cannot decode. `scripts/validate_xr500v_image.py` fails closed on this size, the required SquashFS offset `0x300200`, and the 512-byte header/gap relationship. See **256 MB RAM & kernel diet** for the full story.
 
 ## Build environment
 
@@ -139,18 +165,38 @@ ssh <build-host> 'cd ~/openwrt && \
 ~/openwrt/bin/targets/econet/en751221/openwrt-econet-en751221-tplink_archer-xr500v-squashfs-sysupgrade.bin
 ```
 
-### Flashing (slot B, from stock only)
+### Flashing / sysupgrade (slot B)
 
-The flash flow is intentionally conservative — it goes through the stock OEM telnet, never through running OpenWrt:
+Current images include board-specific `platform_check_image()` and
+`platform_do_upgrade()` support.  From a running XR500v OpenWrt build, use only
+the validated, TrendChip-patched image:
 
 ```bash
-# a. patch the proprietary TrendChip / tplink-v2 header (else the bootloader crashes
-#    decoding the image). Verify the ELF entry each build; the patcher's --entry default
-#    can drift.
-python3 ~/xr500v-openwrt/scripts/patch_trendchip_header.py IN.bin OUT.bin
+python3 scripts/validate_xr500v_image.py RAW.bin --kernel-bin \
+  build_dir/target-mips_24kc_musl/linux-econet_en751221/tplink_archer-xr500v-kernel.bin
+python3 scripts/patch_trendchip_header.py RAW.bin PATCHED.bin --entry 0x80020000
+python3 scripts/validate_xr500v_image.py PATCHED.bin --kernel-bin \
+  build_dir/target-mips_24kc_musl/linux-econet_en751221/tplink_archer-xr500v-kernel.bin \
+  --require-trendchip
+scp PATCHED.bin root@192.168.68.222:/tmp/
+ssh root@192.168.68.222 'sysupgrade -T /tmp/PATCHED.bin && sysupgrade /tmp/PATCHED.bin'
+```
 
-# b. slice kernel1 + rootfs1, TFTP them in, mtd-write — from STOCK telnet :2323
-SRC=OUT.bin ROUTER_IP=<stock-ip> PC_IP=<pc-ip> bash <repo>/…/flash-iter111.sh
+The older stock-recovery route remains useful when OpenWrt cannot boot.  It is
+an alternative to the board-specific sysupgrade path above, not a requirement
+for routine upgrades:
+
+```bash
+# a. patch and fully validate the proprietary TrendChip / tplink-v2 header.
+#    0x80020000 is the LZMA wrapper entry; never substitute the inner ELF entry.
+python3 ~/xr500v-openwrt/scripts/patch_trendchip_header.py \
+  IN.bin OUT.bin --entry 0x80020000
+python3 ~/xr500v-openwrt/scripts/validate_xr500v_image.py \
+  OUT.bin --require-trendchip
+
+# b. slice/pad kernel1 + rootfs1, TFTP them and mtd-write from STOCK telnet :2323
+IMAGE_NAME="$PWD/OUT.bin" ROUTER_IP=<stock-ip> PC_IP=<pc-ip> \
+  bash ~/xr500v-openwrt/scripts/flash-from-wsl.sh
 #   verify K_RC_0 and R_RC_0
 
 # c. select slot B and COLD power-cycle
@@ -159,7 +205,9 @@ SRC=OUT.bin ROUTER_IP=<stock-ip> PC_IP=<pc-ip> bash <repo>/…/flash-iter111.sh
 
 Key rules (each learned during bring-up):
 
-- **Flash only from stock telnet `:2323`.** `mtd write` from running OpenWrt corrupts the NAND.
+- **Never manually run raw `mtd write` from normal OpenWrt.** Use the board's
+  sysupgrade path, which pivots to RAM and slices `kernel1`/`rootfs1` at the
+  verified offsets, or use stock telnet recovery.
 - **`writeflash` argument order is `file SIZE OFFSET /dev/mtd0`** — inverting size/offset clobbers misc + kernel1 + rootfs1.
 - **`bflag set 0` = stock OEM, `bflag set 1` = OpenWrt slot B.** The bootloader's `boot` command crashes; always power-cycle.
 - **COLD boot is mandatory** for the MT7603 (2.4 GHz) SCU clock — a warm reboot / `bflag` change does not re-apply it.
@@ -207,12 +255,11 @@ After this one-time step the preinit hook finds `/dev/ubi0_0` on every boot, the
 
 ### Reflashing without losing the overlay
 
-To update kernel/squashfs while preserving the UBI volume, write **only** the 3 MB squashfs region from stock telnet (preserving everything at/after the UBI offset):
-
-```sh
-# from stock telnet :2323 — writes only 3 MB at NAND offset 0x1b00000
-mtd writeflash /tmp/r1.bin 3145728 28311552 /dev/mtd0
-```
+Normal `sysupgrade` updates only `kernel1` and `rootfs1`, leaving the separate
+`openwrt_ubi` partition untouched.  For stock recovery, use
+`scripts/flash-from-wsl.sh`: it extracts the SquashFS at `0x300200`, pads
+`r1.bin` to the full **16 MiB** `rootfs1` partition and verifies both payload
+sizes before issuing OEM `writeflash`.  Never truncate the rootfs to 3 MiB.
 
 Two reasons to minimize reflashing:
 
@@ -251,7 +298,13 @@ The driver asserts `resource_size(reg) >= sizeof(struct en751221_regs)`. While t
 
 ### Header / entry point
 
-`scripts/patch_trendchip_header.py` writes the TrendChip fields the bootloader reads after decompression (magic, kernel entry, rootfs offset, sub-magic). Two recurring issues: (1) without running it, the bootloader can't decode the image and crashes; (2) its `--entry` default is effectively hardcoded — verify the ELF entry of each build, or the bootloader crashes on a wrong `CP0_EPC`.
+`scripts/patch_trendchip_header.py` writes the TrendChip fields the bootloader
+reads after decompression (magic, wrapper entry, rootfs offset/size and
+sub-magic). The entry is always `0x80020000`, the LZMA wrapper load address;
+the inner ELF entry printed by `readelf` is **not** valid in this header.
+`validate_xr500v_image.py` now decompresses the image stream, enforces the
+kernel budget, verifies the 512-byte zero gap and SquashFS length, and checks
+the complete TrendChip contract before flashing.
 
 ### Network bring-up
 

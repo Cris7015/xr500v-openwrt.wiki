@@ -1,6 +1,22 @@
+> _Mirror of [`docs/`](https://github.com/Cris7015/xr500v-openwrt/tree/main/docs) in the repository, generated 2026-09-20 by `scripts/sync-github-wiki.py`. Edit the files in `docs/`, not the wiki._
+
 ## Summary
 
-The Archer XR500v boots via a proprietary TrendChip/EcoNet-derived bootloader (the `bldr>` prompt) that selects one of two firmware slots through a single byte-flag, `bflag`: `0` boots the stock OEM TCLinux image (slot A), `1` boots OpenWrt (slot B). The kernel partition for each slot is not a plain Linux image but is wrapped in a 512-byte proprietary header that the bootloader parses after LZMA decompression; producing a bootable OpenWrt image requires post-processing the OpenWrt `sysupgrade.bin` with `scripts/patch_trendchip_header.py` so those header fields (magic, kernel entry, rootfs offset/size, sub-magic) are valid — without it the bootloader dereferences garbage and crashes. The NAND is laid out in fixed partitions inherited from the OEM firmware, and OpenWrt adds a dedicated 64 MB UBI partition in the previously-unused free area between 0x3000000 and 0x7000000 without disturbing any OEM partition. A firm rule, learned during development, is that slot B must only be flashed from the **stock firmware** over a telnet shell on port 2323 — writing it from a running OpenWrt corrupts the NAND because the mainline BMT/BBT handling diverges from the OEM's.
+> ### Where it stands now (20 September 2026)
+>
+> This chapter describes the **OEM bootloader layout**, which every public image except
+> the U-Boot track still uses: OpenWrt lives in slot B (`kernel1` + `rootfs1` behind the
+> TrendChip header) and keeps its overlay in the 64 MiB `openwrt_ubi` partition; the
+> stock firmware in slot A is never touched. The current `sysupgrade` path rewrites both
+> slices with a read-back check and re-provisions `openwrt_ubi`, restoring the saved
+> configuration into it. From stock, flash the August factory image first and then the
+> current `sysupgrade`. Units with the December 2019 bootloader (`bmt pool size: 81`) need
+> their own images; the August 2021 bootloader units (`bmt pool size: 94`) are the default.
+>
+> The alternative layout, **U-Boot + one UBI partition** with a FIT image, is documented
+> in [chapter 12](12-uboot-ubi-migration). It is one-way and needs a UART.
+
+The Archer XR500v boots via a proprietary TrendChip/EcoNet-derived bootloader (the `bldr>` prompt) that selects one of two firmware slots through a single byte-flag, `bflag`: `0` boots the stock OEM TCLinux image (slot A), `1` boots OpenWrt (slot B). The kernel partition for each slot is not a plain Linux image but is wrapped in a 512-byte proprietary header that the bootloader parses after LZMA decompression; producing a bootable OpenWrt image requires post-processing the OpenWrt `sysupgrade.bin` with `scripts/patch_trendchip_header.py` so those header fields (magic, kernel entry, rootfs offset/size, sub-magic) are valid — without it the bootloader dereferences garbage and crashes. The NAND is laid out in fixed partitions inherited from the OEM firmware, and OpenWrt adds a dedicated 64 MB UBI partition in the previously-unused free area between 0x3000000 and 0x7000000 without disturbing any OEM partition. Routine upgrades now use the board-specific, BMT-aware OpenWrt `sysupgrade` path; a manual `mtd write` from the live root remains unsupported. Stock telnet/web flashing is retained as the recovery and first-install path.
 
 This page is the canonical reference for the boot path, the full partition map with offsets, the header format and the patcher, the flashing procedure with its exact argument order, the repartition work, the UART pinout, the bootloader command set, and the brick taxonomy / recovery procedure. The device is recoverable from almost any software mistake (soft brick) via UART, the bootloader prompt, a local TFTP server and full NAND backups; only damaging the `boot` partition or the SoC itself is a true (hard) brick. See [02-hardware-chip-inventory.md](02-hardware-chip-inventory) for the SoC/chip inventory and [11-openwrt-port-build-persistence.md](11-openwrt-port-build-persistence) for the DTS and driver details.
 
@@ -181,11 +197,34 @@ The header patch is a manual step: `make target/linux/install` / `make world` re
 
 ## Flashing slot B
 
-### The one hard rule: flash from stock only
+### Normal upgrade: board-specific OpenWrt sysupgrade
 
-Slot B (`kernel1` + `rootfs1`) must be written from the **stock OEM firmware** via its telnet shell on port **2323**, using the OEM `mtd` tools. **Do not** flash from a running OpenWrt with `mtd write`, even though the command exits 0 and an immediate re-read appears to verify.
+From a running XR500v OpenWrt, copy the **TrendChip-patched** image to RAM,
+validate it, and let sysupgrade perform the write after pivoting away from the
+live root:
 
-Cause: the mainline `en75_bmt` driver, without the factory BBT correctly populated, skips bad blocks via per-boot OOB scanning, which makes the logical→physical mapping inconsistent under concurrent writes. The write *claims* success but the data is corrupt on later read. Symptoms of an OpenWrt-side write (seen twice in development): repeated `Skipping bad block at 0x002a0000 [e]` at identical offsets, `Failed to get erase block status` at the end of the loop, and on the next boot `decompression error -- System halted` or `SQUASHFS error: xz decompression failed`. A stock-side write shows a single clean `[e][w]` per block and consistent re-reads.
+```sh
+scp openwrt-...-sysupgrade-patched.bin root@192.168.68.222:/tmp/xr500v.bin
+ssh root@192.168.68.222 'sysupgrade -T /tmp/xr500v.bin && sysupgrade /tmp/xr500v.bin'
+```
+
+`platform_check_image()` enforces the complete fixed TrendChip header,
+wrapper load/entry, partition bounds, all-zero 512-byte gap and SquashFS at
+`0x300200`. `platform_do_upgrade()` writes only the first 3 MiB to `kernel1`
+and the SquashFS slice beginning at `0x300200` to `rootfs1`, through the
+running kernel's BMT-aware NAND path. The separate `openwrt_ubi` overlay is
+preserved unless `sysupgrade -n` is explicitly used.
+Do **not** substitute hand-written `mtd write` commands: they bypass the image
+checks, fixed slicing and controlled RAM-pivot upgrade flow.
+
+The earlier “OpenWrt writes always corrupt NAND” rule predates working OEM-BMT
+management in `en75_bmt`. It remains useful historical context for old images,
+but is no longer the procedure for current builds.
+
+### Stock OEM recovery / first-install path
+
+When OpenWrt cannot boot, slot B can still be written from the **stock OEM
+firmware** via its telnet shell on port **2323**, using the OEM `mtd` tools.
 
 To get into the stock telnet shell, boot stock (`bflag 0`) and start telnetd (this does not persist across reboot):
 
@@ -224,7 +263,13 @@ The `-f` skips the "Bad trx header" validation (the proprietary header is not a 
 The patched `sysupgrade.bin` is split into the two partition payloads:
 
 - `k1.bin` = first 0x300000 (3 MB) of the patched image → `kernel1`.
-- `r1.bin` = from the squashfs magic `hsqs` to +0x1000000 (16 MB) → `rootfs1`. The `tplink-v2-header -R 0x400000` recipe places the squashfs at `0x200 + KERNEL_SIZE = 0x300200` for this device (KERNEL_SIZE = 3 MB), **not** at the originally hardcoded 0x400000 — the slicer locates `hsqs` dynamically to be safe.
+- `r1.bin` = from the validated SquashFS magic at exact file offset `0x300200`
+  to +0x1000000 (16 MB) → `rootfs1`.  The `tplink-v2-header -R 0x400000`
+  recipe places the filesystem at `0x200 + KERNEL_SIZE = 0x300200` for this
+  device (KERNEL_SIZE = 3 MB), **not** at the originally hardcoded `0x400000`.
+  The slicer uses the exact validated offset rather than searching for the
+  first `hsqs` byte sequence, which could theoretically occur inside the
+  compressed kernel.
 
 ### End-to-end procedure
 
@@ -238,6 +283,31 @@ The patched `sysupgrade.bin` is split into the two partition payloads:
 5. TFTP k1.bin/r1.bin to /tmp; mtd write kernel1; mtd writeflash rootfs1
 6. bflag set 1, power-cycle (no intercept) -> OpenWrt
 ```
+
+The helper is fail-closed around the destructive boundary.  It first runs the
+XR500v image validator (TrendChip magic, 3 MiB kernel layout and SquashFS at
+`0x300200`), requires exact local payload sizes, then records a dedicated TFTP
+session.  Both download return codes and both router-side sizes must match
+before a second telnet session can issue any MTD command.  The rootfs write is
+gated on `kernel1` returning `RC=0`, and the host requires `K_RC_0`, `R_RC_0`
+and a final completion marker before printing success.  Keep the complete
+transcript when diagnosing a failure; a timeout or a missing marker is a failed
+flash attempt even if the telnet pipeline itself exits zero.
+
+For a high-confidence lab verification, read the partitions back before
+changing `bflag`.  Stock exposes `kernel1` as `/dev/mtdblock6`; `rootfs1` can be
+read from the full-device block node at offset `0x1b00000`:
+
+```sh
+tftp -p -l /dev/mtdblock6 -r readback_kernel1.bin PC_IP
+dd if=/dev/mtdblock0 of=/tmp/readback_rootfs1.bin \
+   bs=4096 skip=6912 count=4096
+tftp -p -l /tmp/readback_rootfs1.bin -r readback_rootfs1.bin PC_IP
+```
+
+This requires a TFTP server which accepts WRQ/uploads.  Compare sizes and a
+cryptographic hash against the two payloads on the host; do not treat only the
+`hsqs` magic as a full-partition verification.
 
 ### Web install (stock web UI, no UART)
 

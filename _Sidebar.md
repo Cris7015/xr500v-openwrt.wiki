@@ -14,7 +14,8 @@
 - [09 · GPON / xPON Status](09-gpon-xpon-status)
 - [10 · Stock Firmware Access](10-stock-firmware-access)
 - [11 · Build & Persistence](11-openwrt-port-build-persistence)
+- [12 · U-Boot + UBI migration](12-uboot-ubi-migration)
 
 ---
 
-[← Source repo](https://github.com/Cris7015/xr500v-openwrt)
+[← Source repo](https://github.com/Cris7015/xr500v-openwrt) · [Releases](https://github.com/Cris7015/xr500v-openwrt/releases)

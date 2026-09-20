@@ -1,3 +1,5 @@
+> _Mirror of [`docs/`](https://github.com/Cris7015/xr500v-openwrt/tree/main/docs) in the repository, generated 2026-09-20 by `scripts/sync-github-wiki.py`. Edit the files in `docs/`, not the wiki._
+
 # Stock firmware access & security notes
 
 > Scope: this page documents the **stock (OEM) firmware** that ships in slot A of the owner's Archer XR500v, as observed by reverse-engineering the device the owner physically possesses. It is reference material for understanding how the factory image is built, how it authenticates console/management access, and how it validates firmware uploads — the background needed to replace it with [OpenWrt](11-openwrt-port-build-persistence) without bricking the unit. Everything below was recovered from the device's own flash dumps and from disassembly of the OEM binaries; nothing here is theoretical. The single most reusable result is the web-upload signature scheme in §6: reverse-engineering the OEM updater's MD5+salt firmware check makes it possible to install a custom image through the factory web UI, no telnet or UART required.
@@ -204,7 +206,11 @@ fw[0x40:0x50] = hashlib.md5(bytes(fw)).digest()                    # then store 
 
 With that header, the OEM updater accepts a custom (OpenWrt) image and flashes it. This was confirmed working on the owner's device with an OpenWrt build. It removes the dependency on the telnet `:2323` flashing path for the common case — though that path remains the recommended recovery channel.
 
-> Caveat — which channel to flash from: writing **slot B from running OpenWrt** corrupts the NAND (the mainline `en75_bmt` driver lacks the OEM bad-block table, so writes silently mis-map). Production-quality slot-B flashing must be done from the **stock** telnet `:2323` shell or via the verified web-upload above, not from a live OpenWrt session. See [Boot, partitions & flashing](03-boot-partitions-flashing) for the full flashing and recovery procedure and the `bflag` slot-selection mechanism.
+> Current channel guidance: the old warning about all OpenWrt-side writes
+> predates working OEM-BMT management. Current images support the validated,
+> board-specific `sysupgrade` path; raw manual `mtd write` is still forbidden.
+> Stock telnet `:2323` and the verified web upload remain recovery/first-install
+> channels. See [Boot, partitions & flashing](03-boot-partitions-flashing).
 
 ## 7. Reverse-engineering workflow (for similar HGW/TC3162 devices)
 
