@@ -1,4 +1,4 @@
-> _Mirror of [`docs/`](https://github.com/Cris7015/xr500v-openwrt/tree/main/docs) in the repository, generated 2026-09-26 by `scripts/sync-github-wiki.py`. Edit the files in `docs/`, not the wiki._
+> _Mirror of [`docs/`](https://github.com/Cris7015/xr500v-openwrt/tree/main/docs) in the repository, generated 2026-10-07 by `scripts/sync-github-wiki.py`. Edit the files in `docs/`, not the wiki._
 
 # Stock firmware access & security notes
 
